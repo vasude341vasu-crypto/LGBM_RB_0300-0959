@@ -44,6 +44,7 @@ TP_R = None                 # take-profit in R multiples (e.g. 2.0). None = time
 
 # ---------------------------------------------------------------- training
 HISTORY_YEARS = 3           # history to download (set MT5 Options > Charts > Max bars = Unlimited)
+TRAIN_END_DATE = "2026-12-24"  # inclusive cutoff "YYYY-MM-DD" (or "DD.MM.YYYY"), None = use all latest bars
 LABEL_MIN_R = 0.0           # label = 1 if the trade made more than this many R (after spread)
 TRAIN_FRAC = 0.6            # walk-forward split by date: 60% train / 20% validation / 20% test
 VAL_FRAC = 0.2
@@ -74,6 +75,8 @@ MODEL_DIR = os.path.join(BASE_DIR, "models")
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 MODEL_FILE = os.path.join(MODEL_DIR, "lgbm_range_breakout.txt")
 OOS_MODEL_FILE = os.path.join(MODEL_DIR, "lgbm_range_breakout_oos.txt")
+MODEL_FILE_WT = os.path.join(MODEL_DIR, "lgbm_range_breakout_wt.txt")
+OOS_MODEL_FILE_WT = os.path.join(MODEL_DIR, "lgbm_range_breakout_wt_oos.txt")
 META_FILE = os.path.join(MODEL_DIR, "model_meta.json")
 for _d in (DATA_DIR, MODEL_DIR, LOG_DIR):
     os.makedirs(_d, exist_ok=True)

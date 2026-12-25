@@ -20,16 +20,27 @@
 // there). This compiles with any MetaEditor. To embed the model inside the .ex5 instead, uncomment
 // the next line and compile from the ThinkMarkets terminal's own MetaEditor (press F4 in that MT5).
 //#define RB_EMBED_MODEL
-#define RB_MODEL_FILE     "LGBM_RB\\lgbm_rb.onnx"
-#define RB_MODEL_FILE_OOS "LGBM_RB\\lgbm_rb_oos.onnx"
-#property tester_file "LGBM_RB\\lgbm_rb.onnx"     // copies live model to Strategy Tester agents
-#property tester_file "LGBM_RB\\lgbm_rb_oos.onnx" // copies OOS backtest model to Strategy Tester agents
+#define RB_MODEL_FILE        "LGBM_RB\\lgbm_rb.onnx"
+#define RB_MODEL_FILE_OOS    "LGBM_RB\\lgbm_rb_oos.onnx"
+#define RB_MODEL_FILE_WT     "LGBM_RB\\lgbm_rb_wt.onnx"
+#define RB_MODEL_FILE_WT_OOS "LGBM_RB\\lgbm_rb_wt_oos.onnx"
+#define RB_RUNTIME_META_FILE "LGBM_RB\\lgbm_rb_runtime.txt"
+#property tester_file "LGBM_RB\\lgbm_rb.onnx"        // copies live C4 Binary model to Strategy Tester agents
+#property tester_file "LGBM_RB\\lgbm_rb_oos.onnx"    // copies OOS C4 Binary model to Strategy Tester agents
+#property tester_file "LGBM_RB\\lgbm_rb_wt.onnx"     // copies live Return-Weighted model to Strategy Tester agents
+#property tester_file "LGBM_RB\\lgbm_rb_wt_oos.onnx" // copies OOS Return-Weighted model to Strategy Tester agents
+#property tester_file "LGBM_RB\\lgbm_rb_runtime.txt" // copies updated thresholds & dates to Strategy Tester agents
 #ifdef RB_EMBED_MODEL
-#resource "\\Experts\\LGBM_RB_0300-0959\\lgbm_rb.onnx"     as uchar ExtModel[]
-#resource "\\Experts\\LGBM_RB_0300-0959\\lgbm_rb_oos.onnx" as uchar ExtModelOOS[]
+#resource "\\Experts\\LGBM_RB_0300-0959\\lgbm_rb.onnx"        as uchar ExtModel[]
+#resource "\\Experts\\LGBM_RB_0300-0959\\lgbm_rb_oos.onnx"    as uchar ExtModelOOS[]
+#resource "\\Experts\\LGBM_RB_0300-0959\\lgbm_rb_wt.onnx"     as uchar ExtModelWT[]
+#resource "\\Experts\\LGBM_RB_0300-0959\\lgbm_rb_wt_oos.onnx" as uchar ExtModelWTOOS[]
 #endif
 #include <Trade\Trade.mqh>
 #include "lgbm_rb_meta.mqh"
+#ifndef RB_THRESHOLD_WT
+#define RB_THRESHOLD_WT RB_THRESHOLD
+#endif
 #ifndef RB_TP_R
 #define RB_TP_R 0        // older lgbm_rb_meta.mqh without take-profit -> no TP
 #endif
@@ -40,7 +51,14 @@
 #define RB_TRAIN_END D'1970.01.01 00:00'
 #endif
 
+enum ENUM_RB_MODEL
+  {
+   RB_MODEL_BINARY   = 0, // Current C4 Binary (y = R > 0)
+   RB_MODEL_WEIGHTED = 1  // Return-Weighted Binary log(1+|R|) [Best ML]
+  };
+
 input group "Trading"
+input ENUM_RB_MODEL InpModelMode   = RB_MODEL_BINARY; // Model switch
 input bool   InpTrade              = true;     // Place trades (false = log signals only)
 input double InpThreshold          = 0.0;      // Probability threshold (0 = value from training)
 input double InpTP_R               = -1.0;     // Take-profit in R (-1 = value from training, 0 = no TP)
@@ -89,6 +107,11 @@ struct Setup
 CTrade   trade;
 long     g_onnx = INVALID_HANDLE;
 double   g_th = RB_THRESHOLD;
+double   g_thBin = RB_THRESHOLD;
+double   g_thWt = RB_THRESHOLD_WT;
+datetime g_oosStart = RB_OOS_START;
+datetime g_trainEnd = RB_TRAIN_END;
+string   g_trainedAt = "";
 double   g_tp = RB_TP_R;
 string   g_sym[];
 int      g_code[];
@@ -396,19 +419,56 @@ double NormPrice(const string sym, double px)
    return(NormalizeDouble(px, dg));
   }
 
+string ModelTag()
+  {
+   return((InpModelMode == RB_MODEL_WEIGHTED) ? "WEIGHTED" : "BINARY");
+  }
+
+void LoadRuntimeMeta()
+  {
+   g_thBin     = RB_THRESHOLD;
+   g_thWt      = RB_THRESHOLD_WT;
+   g_oosStart  = RB_OOS_START;
+   g_trainEnd  = RB_TRAIN_END;
+   g_trainedAt = "";
+   int h = FileOpen(RB_RUNTIME_META_FILE, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ);
+   if(h == INVALID_HANDLE) return;
+   while(!FileIsEnding(h))
+     {
+      string line = StrTrim(FileReadString(h));
+      int eq = StringFind(line, "=");
+      if(eq <= 0) continue;
+      string k = StrTrim(StringSubstr(line, 0, eq));
+      string v = StrTrim(StringSubstr(line, eq + 1));
+      if(k == "threshold"    && StringToDouble(v) > 0.0) g_thBin = StringToDouble(v);
+      else if(k == "threshold_wt" && StringToDouble(v) > 0.0) g_thWt = StringToDouble(v);
+      else if(k == "oos_start" && v != "") g_oosStart = StringToTime(v);
+      else if(k == "train_end" && v != "") g_trainEnd = StringToTime(v);
+      else if(k == "trained_at") g_trainedAt = v;
+     }
+   FileClose(h);
+  }
+
 //+------------------------------------------------------------------+
 int OnInit()
   {
-   string modelFile = InpUseOOSModel ? RB_MODEL_FILE_OOS : RB_MODEL_FILE;
+   LoadRuntimeMeta();
+   bool isWt = (InpModelMode == RB_MODEL_WEIGHTED);
+   string modelFile = isWt ? (InpUseOOSModel ? RB_MODEL_FILE_WT_OOS : RB_MODEL_FILE_WT)
+                           : (InpUseOOSModel ? RB_MODEL_FILE_OOS    : RB_MODEL_FILE);
 #ifdef RB_EMBED_MODEL
-   g_onnx = InpUseOOSModel ? OnnxCreateFromBuffer(ExtModelOOS, ONNX_DEFAULT)
-                           : OnnxCreateFromBuffer(ExtModel, ONNX_DEFAULT);
+   if(isWt)
+      g_onnx = InpUseOOSModel ? OnnxCreateFromBuffer(ExtModelWTOOS, ONNX_DEFAULT)
+                              : OnnxCreateFromBuffer(ExtModelWT, ONNX_DEFAULT);
+   else
+      g_onnx = InpUseOOSModel ? OnnxCreateFromBuffer(ExtModelOOS, ONNX_DEFAULT)
+                              : OnnxCreateFromBuffer(ExtModel, ONNX_DEFAULT);
 #else
    g_onnx = OnnxCreate(modelFile, ONNX_DEFAULT);
 #endif
    if(g_onnx == INVALID_HANDLE)
      {
-      PrintFormat("Cannot load ONNX model (error %d). Expected file: MQL5\\Files\\%s - run train.py then to_onnx.py",
+      PrintFormat("Cannot load ONNX model (error %d). Expected file: MQL5\\Files\\%s - run train.py",
                   GetLastError(), modelFile);
       return(INIT_FAILED);
      }
@@ -419,7 +479,8 @@ int OnInit()
       !OnnxSetOutputShape(g_onnx, 1, out_prob))
      { Print("ONNX shape setup failed, error ", GetLastError()); return(INIT_FAILED); }
 
-   g_th = (InpThreshold > 0.0) ? InpThreshold : RB_THRESHOLD;
+   double defTh = isWt ? g_thWt : g_thBin;
+   g_th = (InpThreshold > 0.0) ? InpThreshold : defTh;
    g_tp = (InpTP_R >= 0.0) ? InpTP_R : RB_TP_R;
    if(g_tp != RB_TP_R)
       PrintFormat("NOTE: TP %.2fR differs from the %.2fR the model was trained with", g_tp, (double)RB_TP_R);
@@ -433,22 +494,24 @@ int OnInit()
 
    if(InpUseOOSModel)
      {
-      PrintFormat("OOS MODE: loaded %s (unseen >= %s, pre-OOS trades %s)",
-                  modelFile, TimeToString(RB_OOS_START, TIME_DATE),
+      PrintFormat("OOS MODE [%s]: loaded %s (unseen >= %s, pre-OOS trades %s)",
+                  ModelTag(), modelFile, TimeToString(g_oosStart, TIME_DATE),
                   InpOOSOnlyTrades ? "BLOCKED" : "ALLOWED");
       if(!MQLInfoInteger(MQL_TESTER))
          Print("NOTE: InpUseOOSModel=true is for historical OOS backtesting; use false for live trading.");
      }
-   else if(MQLInfoInteger(MQL_TESTER) && TimeTradeServer() < RB_TRAIN_END)
+   else if(MQLInfoInteger(MQL_TESTER) && TimeTradeServer() < g_trainEnd)
      {
-      PrintFormat("WARNING: Backtesting with LIVE model (trained through %s) is IN-SAMPLE! Set InpUseOOSModel=true for honest OOS testing (>= %s).",
-                  TimeToString(RB_TRAIN_END, TIME_DATE), TimeToString(RB_OOS_START, TIME_DATE));
+      PrintFormat("WARNING: Backtesting with LIVE %s model (trained through %s) is IN-SAMPLE! Set InpUseOOSModel=true for honest OOS testing (>= %s).",
+                  ModelTag(), TimeToString(g_trainEnd, TIME_DATE), TimeToString(g_oosStart, TIME_DATE));
      }
 
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) && !MQLInfoInteger(MQL_TESTER))
       Print("WARNING: Algo Trading is OFF - turn it on or orders will be rejected.");
-   PrintFormat("LGBM RB ONNX started (%s): %d symbols, threshold %.2f, TP %.2fR, risk %.2f%%, magic %I64d, trading %s",
-               InpUseOOSModel ? "OOS" : "LIVE", g_n, g_th, g_tp, InpRiskPercent, InpMagic,
+   PrintFormat("LGBM RB ONNX started [%s / %s]: %d symbols, threshold %.4f, TP %.2fR, risk %.2f%%, magic %I64d, trained %s, trading %s",
+               ModelTag(), InpUseOOSModel ? "OOS" : "LIVE",
+               g_n, g_th, g_tp, InpRiskPercent, InpMagic,
+               (g_trainedAt != "") ? g_trainedAt : TimeToString(g_trainEnd, TIME_DATE),
                InpTrade ? "ON" : "OFF (signals only)");
 
    if(InpParityDump)
@@ -825,7 +888,7 @@ void ProcessSymbol(int i)
    datetime t1 = iTime(sym, PERIOD_M5, 1);              // the bar that just closed
    if(t1 == 0) return;
    datetime day = DayStart(t1);
-   if(InpUseOOSModel && InpOOSOnlyTrades && t1 < RB_OOS_START)
+   if(InpUseOOSModel && InpOOSOnlyTrades && t1 < g_oosStart)
      { g_lastBar[i] = t0; g_doneDay[i] = day; return; }
    int m1 = MinOfDay(t1);
    if(g_doneDay[i] == day || m1 <= RB_RANGE_END)        // done today / range still forming
@@ -907,7 +970,7 @@ void Decide(int i, const Setup &s, double p)
    string decision = "SKIP", note = "";
 
    if(p < 0)                                note = "inference error";
-   else if(p < g_th)                        note = StringFormat("p %.3f < %.2f", p, g_th);
+   else if(p < g_th)                        note = StringFormat("p %.3f < %.4f", p, g_th);
    else if(!InpTrade)                       { decision = "SIGNAL"; note = "trading disabled"; }
    else if(hasSym)                          note = "position already open";
    else if(nOpen >= InpMaxOpenTrades)        note = "max open trades";
@@ -924,7 +987,8 @@ void Decide(int i, const Setup &s, double p)
         {
          trade.SetTypeFillingBySymbol(sym);
          int dg = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
-         string cm = StringFormat("LGBM RB p%.2f", p);
+         string cm = (InpModelMode == RB_MODEL_WEIGHTED) ? StringFormat("LGBM RB WT p%.2f", p)
+                                                         : StringFormat("LGBM RB p%.2f", p);
          double slNorm = NormPrice(sym, sl);
          double tp = (g_tp > 0) ? NormPrice(sym, entry + s.dir * g_tp * riskDist) : 0.0;
          bool ok = (s.dir == 1) ? trade.Buy(lots, sym, 0, slNorm, tp, cm)

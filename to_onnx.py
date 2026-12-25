@@ -28,6 +28,8 @@ ASSET_CODES = ["fx", "metal", "crypto", "index", "energy"]   # same order as str
 BASE = C.BASE_DIR
 OUT_ONNX = os.path.join(BASE, "lgbm_rb.onnx")
 OUT_ONNX_OOS = os.path.join(BASE, "lgbm_rb_oos.onnx")
+OUT_ONNX_WT = os.path.join(BASE, "lgbm_rb_wt.onnx")
+OUT_ONNX_WT_OOS = os.path.join(BASE, "lgbm_rb_wt_oos.onnx")
 OUT_MQH = os.path.join(BASE, "lgbm_rb_meta.mqh")
 
 
@@ -43,7 +45,7 @@ def convert(booster, n_feat):
     return onx
 
 
-def verify(booster, meta, onnx_path, setups_csv):
+def verify(booster, meta, onnx_path, setups_csv, th=None):
     if not os.path.exists(setups_csv):
         print("  (no data/setups.csv - skipping verification)")
         return
@@ -61,9 +63,10 @@ def verify(booster, meta, onnx_path, setups_csv):
         Xn["asset_class"] = X["asset_class"].cat.codes
     _, prob = ort.InferenceSession(onnx_path).run(None, {"input": Xn.astype(np.float32).values})
     d = np.abs(prob[:, 1] - p_lgb)
-    th = meta["threshold"]
+    if th is None:
+        th = meta["threshold"]
     flips = int(((prob[:, 1] >= th) != (p_lgb >= th)).sum())
-    print(f"  verified on {len(df)} setups: max|diff| {d.max():.2e}, rows >1e-3: {(d > 1e-3).sum()}, "
+    print(f"  verified on {len(df)} setups (th={th}): max|diff| {d.max():.2e}, rows >1e-3: {(d > 1e-3).sum()}, "
           f"trade decisions changed: {flips}")
     if flips > 0.001 * len(df):
         sys.exit("  ONNX model disagrees with LightGBM - do not use it.")
@@ -85,6 +88,7 @@ def write_mqh(meta):
         f"#define RB_NFEAT {len(meta['features'])}",
         f"#define RB_NSYM {len(cats)}",
         f"#define RB_THRESHOLD {meta['threshold']}",
+        f"#define RB_THRESHOLD_WT {meta.get('threshold_wt', meta['threshold'])}",
         f"#define RB_RANGE_START {_hm(C.RANGE_START)}   // {C.RANGE_START} server time, minutes of day",
         f"#define RB_RANGE_END {_hm(C.RANGE_END)}     // {C.RANGE_END}",
         f"#define RB_ENTRY_DEADLINE {_hm(C.ENTRY_DEADLINE)}  // {C.ENTRY_DEADLINE}",
@@ -104,7 +108,22 @@ def write_mqh(meta):
     open(OUT_MQH, "w").write("\n".join(lines))
 
 
-def export_one(model_path, out_onnx, files_dir, meta, label):
+def write_runtime_meta(meta, files_dir):
+    """Write key=value metadata read by LGBM_RB_ONNX.mq5 at OnInit (no recompile needed after retrain)."""
+    rt_path = os.path.join(files_dir, "lgbm_rb_runtime.txt")
+    lines = [
+        f"threshold={meta['threshold']}",
+        f"threshold_wt={meta.get('threshold_wt', meta['threshold'])}",
+        f"oos_start={_mql_date(meta.get('oos_start', ''))}",
+        f"train_end={_mql_date(meta.get('train_end', ''))}",
+        f"trained_at={meta.get('trained_at', '')}",
+        "",
+    ]
+    open(rt_path, "w").write("\n".join(lines))
+    return rt_path
+
+
+def export_one(model_path, out_onnx, files_dir, meta, label, th=None):
     booster = lgb.Booster(model_file=model_path)
     onx = convert(booster, len(FEATURES))
     onnx.save(onx, out_onnx)
@@ -112,7 +131,7 @@ def export_one(model_path, out_onnx, files_dir, meta, label):
     shutil.copy(out_onnx, os.path.join(C.MODEL_DIR, fname))
     shutil.copy(out_onnx, os.path.join(files_dir, fname))
     print(f"[{label}] Saved {out_onnx} ({os.path.getsize(out_onnx):,} bytes) -> {files_dir}")
-    verify(booster, meta, out_onnx, os.path.join(C.DATA_DIR, "setups.csv"))
+    verify(booster, meta, out_onnx, os.path.join(C.DATA_DIR, "setups.csv"), th=th)
 
 
 def main():
@@ -123,14 +142,21 @@ def main():
         sys.exit("The EA is written for M5.")
     files_dir = os.path.normpath(os.path.join(BASE, "..", "..", "Files", "LGBM_RB"))   # MQL5\Files\LGBM_RB
     os.makedirs(files_dir, exist_ok=True)
-    export_one(C.MODEL_FILE, OUT_ONNX, files_dir, meta, "LIVE")
+    th_bin = meta["threshold"]
+    th_wt = meta.get("threshold_wt", th_bin)
+    export_one(C.MODEL_FILE, OUT_ONNX, files_dir, meta, "LIVE   ", th=th_bin)
     if os.path.exists(C.OOS_MODEL_FILE):
-        export_one(C.OOS_MODEL_FILE, OUT_ONNX_OOS, files_dir, meta, "OOS ")
+        export_one(C.OOS_MODEL_FILE, OUT_ONNX_OOS, files_dir, meta, "OOS    ", th=th_bin)
     else:
         print(f"  (no {C.OOS_MODEL_FILE} yet - re-run train.py to generate the OOS backtest model)")
+    if os.path.exists(C.MODEL_FILE_WT):
+        export_one(C.MODEL_FILE_WT, OUT_ONNX_WT, files_dir, meta, "LIVE_WT", th=th_wt)
+    if os.path.exists(C.OOS_MODEL_FILE_WT):
+        export_one(C.OOS_MODEL_FILE_WT, OUT_ONNX_WT_OOS, files_dir, meta, "OOS_WT ", th=th_wt)
     write_mqh(meta)
-    print(f"Saved {OUT_MQH}  (threshold {meta['threshold']}, OOS start {meta.get('oos_start', 'n/a')})")
-    print("Now open LGBM_RB_ONNX.mq5 in MetaEditor and press F7 to compile.")
+    rt_path = write_runtime_meta(meta, files_dir)
+    print(f"Saved {OUT_MQH} & {rt_path}  (threshold {th_bin}, weighted threshold {th_wt}, OOS start {meta.get('oos_start', 'n/a')}, train end {meta.get('train_end', 'n/a')})")
+    print("Live ONNX models + runtime metadata are ready in MQL5\\Files\\LGBM_RB\\ - restart EA to load immediately (recompile only needed if EA code changed).")
 
 
 if __name__ == "__main__":

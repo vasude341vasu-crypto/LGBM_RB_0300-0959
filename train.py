@@ -88,7 +88,24 @@ def pick_threshold(p, R):
     return round(float(best_th), 2)
 
 
-def fit_and_evaluate(data, symbol_categories, out_dir=C.MODEL_DIR, log=print):
+def pick_threshold_general(scores, R):
+    """Selective quantile threshold search (filters out at least bottom 50% on validation)."""
+    scores = np.asarray(scores, dtype=float)
+    R = np.asarray(R, dtype=float)
+    cands = np.unique(np.quantile(scores, np.linspace(0.50, 0.85, 36)))
+    best_th, best_score = float(cands[0]), -np.inf
+    for th in cands:
+        m = scores >= th
+        cnt = int(m.sum())
+        if cnt < C.MIN_VAL_TRADES:
+            continue
+        score = float(R[m].mean()) * np.sqrt(cnt)
+        if score > best_score:
+            best_th, best_score = float(th), score
+    return round(float(best_th), 4)
+
+
+def fit_and_evaluate(data, symbol_categories, out_dir=C.MODEL_DIR, log=print, weight_mode=None):
     dates = np.sort(data["date"].unique())
     d1 = dates[int(len(dates) * C.TRAIN_FRAC)]
     d2 = dates[int(len(dates) * (C.TRAIN_FRAC + C.VAL_FRAC))]
@@ -96,18 +113,28 @@ def fit_and_evaluate(data, symbol_categories, out_dir=C.MODEL_DIR, log=print):
     tr = data[data.date < d1 - np.timedelta64(1, "D")]
     va = data[(data.date >= d1) & (data.date < d2 - np.timedelta64(1, "D"))]
     te = data[data.date >= d2]
-    log(f"\nSplit by date: train {len(tr)} | val {len(va)} | test {len(te)} setups")
+    tag = "Return-Weighted Binary log(1+|R|)" if weight_mode == "log1p_abs_r" else "C4 Binary (y = R > 0)"
+    sfx = "_wt" if weight_mode == "log1p_abs_r" else ""
+    log(f"\n--- Training {tag} ---")
+    log(f"Split by date: train {len(tr)} | val {len(va)} | test {len(te)} setups")
     log(f"  train < {pd.Timestamp(d1).date()} <= val < {pd.Timestamp(d2).date()} <= test")
 
+    w_tr = np.log1p(np.abs(tr.R.values)) if weight_mode == "log1p_abs_r" else None
+    w_va = np.log1p(np.abs(va.R.values)) if weight_mode == "log1p_abs_r" else None
+    w_all = np.log1p(np.abs(data.R.values)) if weight_mode == "log1p_abs_r" else None
+
     Xtr, Xva, Xte = (to_model_frame(x, symbol_categories) for x in (tr, va, te))
-    dtr = lgb.Dataset(Xtr, tr.y, categorical_feature=CATEGORICAL, free_raw_data=False)
-    dva = lgb.Dataset(Xva, va.y, categorical_feature=CATEGORICAL, reference=dtr)
+    dtr = lgb.Dataset(Xtr, tr.y, weight=w_tr, categorical_feature=CATEGORICAL, free_raw_data=False)
+    dva = lgb.Dataset(Xva, va.y, weight=w_va, categorical_feature=CATEGORICAL, reference=dtr)
     model = lgb.train(C.LGBM_PARAMS, dtr, C.NUM_BOOST_ROUND, valid_sets=[dva],
                       callbacks=[lgb.early_stopping(C.EARLY_STOPPING, verbose=False)])
     best_iter = max(model.best_iteration, 50)
+    # LightGBM v4 early_stopping truncates booster to best_iteration; ensure weighted OOS has full best_iter trees
+    if weight_mode == "log1p_abs_r" and model.num_trees() < best_iter:
+        model = lgb.train(C.LGBM_PARAMS, dtr, best_iter)
 
     pva = model.predict(Xva, num_iteration=best_iter)
-    th = pick_threshold(pva, va.R.values)
+    th = pick_threshold_general(pva, va.R.values) if weight_mode == "log1p_abs_r" else pick_threshold(pva, va.R.values)
     pte = model.predict(Xte, num_iteration=best_iter)
 
     from sklearn.metrics import roc_auc_score
@@ -134,17 +161,17 @@ def fit_and_evaluate(data, symbol_categories, out_dir=C.MODEL_DIR, log=print):
                         "filt_totalR": f["total_R"]})
     per_sym = pd.DataFrame(per_sym).sort_values("filt_totalR", ascending=False)
     log("\nPer-symbol TEST results:\n" + per_sym.to_string(index=False))
-    per_sym.to_csv(os.path.join(out_dir, "test_per_symbol.csv"), index=False)
-    te.to_csv(os.path.join(out_dir, "test_predictions.csv"), index=False)
+    per_sym.to_csv(os.path.join(out_dir, f"test_per_symbol{sfx}.csv"), index=False)
+    te.to_csv(os.path.join(out_dir, f"test_predictions{sfx}.csv"), index=False)
 
     # final model: refit on ALL data, iterations scaled to the larger sample
     n_final = int(best_iter * len(data) / max(len(tr), 1))
     Xall = to_model_frame(data, symbol_categories)
-    final = lgb.train(C.LGBM_PARAMS, lgb.Dataset(Xall, data.y, categorical_feature=CATEGORICAL),
+    final = lgb.train(C.LGBM_PARAMS, lgb.Dataset(Xall, data.y, weight=w_all, categorical_feature=CATEGORICAL),
                       n_final)
     imp = pd.DataFrame({"feature": FEATURES,
                         "gain": final.feature_importance("gain")}).sort_values("gain", ascending=False)
-    imp.to_csv(os.path.join(out_dir, "feature_importance.csv"), index=False)
+    imp.to_csv(os.path.join(out_dir, f"feature_importance{sfx}.csv"), index=False)
     log("\nTop features:\n" + imp.head(12).to_string(index=False))
     metrics["final_iterations"] = n_final
     metrics["val_start"] = str(pd.Timestamp(d1).date())
@@ -194,9 +221,26 @@ def run_tp_sweep(frames, tps):
     return res
 
 
+def parse_end_date(val):
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in ("none", "latest", "all"):
+        return None
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%Y.%m.%d"):
+        try:
+            return pd.Timestamp(datetime.strptime(s, fmt).date())
+        except ValueError:
+            pass
+    return pd.Timestamp(s).normalize()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cached", action="store_true", help="use data/*.pkl, skip MT5 download")
+    ap.add_argument("--end-date", default=None,
+                    help="inclusive training end date (YYYY-MM-DD or DD.MM.YYYY, or 'latest' for all bars)")
+    ap.add_argument("--no-onnx", action="store_true", help="skip automatic ONNX export after training")
     ap.add_argument("--tp-sweep", default="", help="comma list of TP_R values to compare, e.g. none,1,1.5,2,3")
     args = ap.parse_args()
     if args.tp_sweep:
@@ -210,12 +254,18 @@ def main():
         print(msg)
         lines.append(str(msg))
 
+    end_dt = parse_end_date(args.end_date if args.end_date is not None else getattr(C, "TRAIN_END_DATE", None))
+
     log(f"=== LGBM range breakout training {datetime.now():%Y-%m-%d %H:%M} ===")
     log(f"Range {C.RANGE_START}-{C.RANGE_END}, entries until {C.ENTRY_DEADLINE}, "
         f"close {C.CLOSE_TIME} (server time), TF {C.TIMEFRAME}, TP_R={C.TP_R}")
     frames, sym_map = load_data(args.cached)
     log(f"Symbols with data: {len(frames)}")
     data = build_dataset(frames)
+    if end_dt is not None:
+        before = len(data)
+        data = data[data["date"] <= end_dt].reset_index(drop=True)
+        log(f"Applied end-date cutoff <= {end_dt.date()}: kept {len(data)}/{before} setups")
     data.to_csv(os.path.join(C.DATA_DIR, "setups.csv"), index=False)
     log(f"Total setups: {len(data)}  (baseline win rate {data.y.mean():.3f}, avg R {data.R.mean():+.3f})")
 
@@ -223,22 +273,35 @@ def main():
     model, oos_model, metrics = fit_and_evaluate(data, cats, log=log)
     model.save_model(C.MODEL_FILE)
     oos_model.save_model(C.OOS_MODEL_FILE, num_iteration=metrics["best_iteration"])
+
+    model_wt, oos_model_wt, metrics_wt = fit_and_evaluate(data, cats, log=log, weight_mode="log1p_abs_r")
+    model_wt.save_model(C.MODEL_FILE_WT)
+    oos_model_wt.save_model(C.OOS_MODEL_FILE_WT, num_iteration=metrics_wt["best_iteration"])
+
     meta = {
         "trained_at": datetime.now().isoformat(timespec="seconds"),
         "features": FEATURES, "symbol_categories": cats, "symbol_map": sym_map,
         "threshold": metrics["threshold"],
+        "threshold_wt": metrics_wt["threshold"],
         "val_start": metrics["val_start"],
         "oos_start": metrics["oos_start"],
         "train_end": metrics["train_end"],
         "metrics": metrics,
+        "metrics_wt": metrics_wt,
         "strategy": {k: getattr(C, k) for k in
                      ("TIMEFRAME", "RANGE_START", "RANGE_END", "ENTRY_DEADLINE", "CLOSE_TIME", "TP_R",
                       "LABEL_MIN_R", "MIN_RANGE_COVERAGE")},
     }
     json.dump(meta, open(C.META_FILE, "w"), indent=2, default=str)
     open(os.path.join(C.LOG_DIR, "training_report.txt"), "w").write("\n".join(lines))
-    log(f"\nSaved live model -> {C.MODEL_FILE}")
-    log(f"Saved OOS  model -> {C.OOS_MODEL_FILE}  (unseen test period >= {metrics['oos_start']})")
+    log(f"\nSaved live model    -> {C.MODEL_FILE}")
+    log(f"Saved OOS  model    -> {C.OOS_MODEL_FILE}  (unseen test period >= {metrics['oos_start']})")
+    log(f"Saved live WT model -> {C.MODEL_FILE_WT}")
+    log(f"Saved OOS  WT model -> {C.OOS_MODEL_FILE_WT}  (unseen test period >= {metrics_wt['oos_start']})")
+    if not args.no_onnx:
+        log("\n--- Exporting ONNX models for MT5 EA ---")
+        import to_onnx
+        to_onnx.main()
 
 
 if __name__ == "__main__":
