@@ -1,0 +1,22 @@
+# Python cache & environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Raw broker history & datasets (425+ MB)
+data/
+
+# Trained model artifacts, ONNX binaries, compiled EX5, and logs
+models/
+logs/
+*.onnx
+*.ex5
+
+# Strategy Tester reports
+*.xlsx
+*.csv
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
